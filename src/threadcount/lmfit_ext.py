@@ -1,12 +1,33 @@
-"""Functions to extend classes Model, ModelResult, Parameters from package lmfit."""
+"""Functions to extend classes Model, ModelResult, Parameters from package lmfit.
 
-from copy import copy
+Importing this module also monkey-patches the performance changes that used to
+live in the ``light_dev`` branch of the custom lmfit fork:
+
+* numba-JIT'd ``Parameter.setup_bounds``;
+* the fitting methods ``"fast_leastsq"`` and ``"fast_nelder"``
+  (``Minimizer.leastsq_fast``/``nelder_fast``, ``Model.eval_fast`` and
+  ``Model._residual_fast``).
+
+The fast methods evaluate the model function directly as
+``func(x, *args)``. They therefore require a plain :class:`lmfit.Model` (not a
+``CompositeModel``) and every function argument must be a varying parameter
+(a ``ValueError`` is raised for fixed or expression-constrained arguments).
+``MinimizerResult.aic``/``bic`` keep their lmfit definitions; the fork's
+``chisqr``-based versions are available as ``aic_real``/``bic_real``.
+"""
+
+import warnings
+from copy import copy, deepcopy
 
 import lmfit
 import numpy as np
+from lmfit import minimizer as _lmfit_minimizer
 from lmfit.parameter import tiny as _lmfit_tiny
 from numba import njit
 from numpy import arcsin, inf, sin, sqrt
+from scipy.linalg import LinAlgError, inv
+from scipy.optimize import leastsq as _scipy_leastsq
+from scipy.optimize import minimize as _scipy_minimize
 
 # ---------------------------------------------------------------------------
 # Numba-JIT'd bound-transform kernels (replicate the fork's performance patch).
@@ -457,6 +478,423 @@ def bic_real(self):
         return None
 
 
+def _minimizer_check_fast_params(self):
+    """Check that the fit can use the fast methods (no restriction here)."""
+
+
+def _modelresult_check_fast_params(self):
+    """Require every model function argument to be a varying parameter.
+
+    ``Model.eval_fast`` calls ``func(x, *values)`` with the varying values
+    only, so a fixed (or expression-constrained) function argument would shift
+    all following arguments. Raise instead of silently fitting the wrong model.
+    """
+    model = self.model
+    arg_names = [model._prefix + n for n in model._param_root_names]
+    var_names = list(self.result.var_names)
+    if arg_names != var_names:
+        fixed = [n for n in arg_names if n not in var_names]
+        extra = [n for n in var_names if n not in arg_names]
+        raise ValueError(
+            "Fast fitting methods require every model function argument to be "
+            "a varying parameter, in function order. Not varying: "
+            f"{fixed}; varying but not a function argument: {extra}. "
+            "Use a standard method (e.g. 'leastsq' or 'nelder') instead."
+        )
+
+
+def _model_eval_fast(self, nvars, **kwargs):
+    """Evaluate the model function directly from the list of varying values.
+
+    This skips the `Parameters` machinery and is only called by the fast
+    fitting methods (``fast_leastsq`` and ``fast_nelder``). `nvars` holds the
+    value of every function argument that follows the independent variable
+    ``x``, in function order.
+    """
+    return self.func(kwargs["x"], *nvars)
+
+
+def _model_residual_fast(self, nvars, data, weights, nfev, **kwargs):
+    """Return the residual for the ``fast_leastsq`` and ``fast_nelder`` methods.
+
+    Like :meth:`lmfit.Model._residual` but evaluates the model with
+    :meth:`eval_fast`, and checks for NaN only on the first iterations. The
+    sign convention is ``(data - model) * weights``, as in lmfit.
+    """
+    model = self.eval_fast(nvars, **kwargs)
+
+    # check for NaN at the first iteration
+    if nfev < 2:
+        if self.nan_policy == "raise" and not np.all(np.isfinite(model)):
+            msg = (
+                "The model function generated NaN values and the fit "
+                "aborted! Please check your model function and/or set "
+                "boundaries on parameters where applicable. In cases like "
+                "this, using \"nan_policy='omit'\" will probably not work."
+            )
+            raise ValueError(msg)
+
+    diff = data - model
+
+    if diff.dtype == complex:
+        # data/model are complex
+        diff = diff.ravel().view(float)
+        if weights is not None:
+            if weights.dtype == complex:
+                # weights are complex
+                weights = weights.ravel().view(float)
+            else:
+                # real weights but complex data
+                weights = (weights + 1j * weights).ravel().view(float)
+    if weights is not None:
+        diff *= weights
+    return np.asarray(diff).ravel()  # for compatibility with pandas.Series
+
+
+def _minimizer_residual_fast(self, fvars, apply_bounds_transformation=True):
+    """Residual function for the fast fitting methods.
+
+    Adapted from ``Minimizer.__residual``. The parameter values are passed to
+    the user function as a plain list; the `Parameters` object is neither
+    updated nor evaluated for constraints. The nan policy is applied only on
+    the first iteration.
+    """
+    params = self.result.params
+
+    if fvars.shape == ():
+        fvars = fvars.reshape((1,))
+
+    if apply_bounds_transformation:
+        _par_list = [
+            params[name].from_internal(val)
+            for name, val in zip(self.result.var_names, fvars)
+        ]
+    else:
+        _par_list = list(fvars)
+
+    if self.max_nfev is None:
+        self.max_nfev = 200000 * (len(fvars) + 1)
+
+    self.result.nfev += 1
+    nfev = self.result.nfev
+    self.result.last_internal_values = fvars
+    if self.result.nfev > self.max_nfev:
+        self.result.aborted = True
+        m = f"number of function evaluations > {self.max_nfev}"
+        self.result.message = f"Fit aborted: {m}"
+        self.result.success = False
+        raise _lmfit_minimizer.AbortFitException(
+            f"fit aborted: too many function evaluations {self.max_nfev}"
+        )
+
+    out = self.userfcn(_par_list, *self.userargs, nfev, **self.userkws)
+
+    if callable(self.iter_cb):
+        abort = self.iter_cb(
+            params, self.result.nfev, out, *self.userargs, **self.userkws
+        )
+        self._abort = self._abort or abort
+
+    if self._abort:
+        self.result.residual = out
+        self.result.aborted = True
+        self.result.message = (
+            "Fit aborted by user callback. Could not estimate error-bars."
+        )
+        self.result.success = False
+        raise _lmfit_minimizer.AbortFitException("fit aborted by user.")
+
+    # check nan at the first iteration
+    if nfev < 2:
+        out = _lmfit_minimizer.coerce_float64(
+            np.asarray(out).ravel(), nan_policy=self.nan_policy
+        )
+    return out
+
+
+def _minimizer_penalty_fast(self, fvars):
+    """Fast version of :meth:`lmfit.Minimizer.penalty`."""
+    if self.result.method in ["brute", "shgo", "dual_annealing"]:
+        apply_bounds_transformation = False
+    else:
+        apply_bounds_transformation = True
+
+    r = self._minimizer_residual_fast(fvars, apply_bounds_transformation)
+    if isinstance(r, np.ndarray) and r.size > 1:
+        r = self.reduce_fcn(r)
+        if isinstance(r, np.ndarray) and r.size > 1:
+            r = r.sum()
+    return r
+
+
+def _minimizer_calculate_covariance_matrix_fast(self, fvars):
+    """Fast version of :meth:`lmfit.Minimizer._calculate_covariance_matrix`."""
+    warnings.filterwarnings(action="ignore", module="scipy", message="^internal gelsd")
+
+    nfev = deepcopy(self.result.nfev)
+    best_vals = self.result.params.valuesdict()
+
+    try:
+        Hfun = _lmfit_minimizer.ndt.Hessian(self.penalty_fast, step=1.0e-4)
+        hessian_ndt = Hfun(fvars)
+        cov_x = inv(hessian_ndt) * 2.0
+
+        if cov_x.diagonal().min() < 0:
+            # we know the calculated covariance is incorrect, so we set the covariance to None
+            cov_x = None
+    except (LinAlgError, ValueError):
+        cov_x = None
+    finally:
+        self.result.nfev = nfev
+
+    # restore original values
+    for name in self.result.var_names:
+        self.result.params[name].value = float(best_vals[name])
+    return cov_x
+
+
+def _minimizer_leastsq_fast(self, params=None, max_nfev=None, **kws):
+    """Levenberg-Marquardt fit using the fast residual (``fast_leastsq``).
+
+    Adapted from :meth:`lmfit.Minimizer.leastsq`, with the same default
+    ``scipy.optimize.leastsq`` options.
+    """
+    result = self.prepare_fit(params=params)
+    self._check_fast_params()
+    result.method = "fast_leastsq"
+    result.nfev -= 2  # correct for "pre-fit" initialization/checks
+    variables = result._init_vals_internal
+
+    # note we set the max number of function evaluations here, and send twice that
+    # value to the solver so it essentially never stops on its own
+    self.set_max_nfev(max_nfev, 2000 * (result.nvarys + 1))
+
+    lskws = dict(
+        Dfun=None,
+        full_output=1,
+        col_deriv=0,
+        ftol=1.5e-8,
+        xtol=1.5e-8,
+        gtol=0.0,
+        maxfev=2 * self.max_nfev,
+        epsfcn=1.0e-10,
+        factor=100,
+        diag=None,
+    )
+    if "maxfev" in kws:
+        warnings.warn(
+            _lmfit_minimizer.maxeval_warning.format(
+                "maxfev", _lmfit_minimizer.thisfuncname()
+            ),
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        kws.pop("maxfev")
+
+    lskws.update(self.kws)
+    lskws.update(kws)
+    self.col_deriv = False
+    if lskws["Dfun"] is not None:
+        self.jacfcn = lskws["Dfun"]
+        self.col_deriv = lskws["col_deriv"]
+        lskws["Dfun"] = self._jacobian
+
+    # suppress runtime warnings during fit and error analysis
+    orig_warn_settings = np.geterr()
+    np.seterr(all="ignore")
+    result.call_kws = lskws
+
+    try:
+        lsout = _scipy_leastsq(self._minimizer_residual_fast, variables, **lskws)
+    except _lmfit_minimizer.AbortFitException:
+        pass
+
+    if not result.aborted:
+        _best, _cov, _infodict, errmsg, ier = lsout
+    else:
+        _best = result.last_internal_values
+        _cov = None
+        ier = -1
+        errmsg = "Fit aborted."
+
+    # update parameters
+    for name, val in zip(result.var_names, _best):
+        result.params[name].value = result.params[name].from_internal(val)
+    result.params.update_constraints()
+
+    result.nfev -= 1
+    if result.nfev >= self.max_nfev:
+        result.nfev = self.max_nfev - 1
+    self.result.nfev = result.nfev
+    try:
+        result.residual = self._minimizer_residual_fast(_best)
+        result._calculate_statistics()
+    except _lmfit_minimizer.AbortFitException:
+        pass
+
+    result.ier = ier
+    result.lmdif_message = errmsg
+    result.success = ier in [1, 2, 3, 4]
+    if ier in {1, 2, 3}:
+        result.message = "Fit succeeded."
+    elif ier == 0:
+        result.message = (
+            "Invalid Input Parameters. I.e. more variables "
+            "than data points given, tolerance < 0.0, or "
+            "no data provided."
+        )
+    elif ier == 4:
+        result.message = "One or more variable did not affect the fit."
+    elif ier == 5:
+        result.message = self._err_max_evals.format(lskws["maxfev"])
+    else:
+        result.message = "Tolerance seems to be too small."
+
+    # self.errorbars = error bars were successfully estimated
+    result.errorbars = _cov is not None
+    if result.errorbars:
+        # transform the covariance matrix to "external" parameter space
+        result.covar = self._int2ext_cov_x(_cov, _best)
+        # calculate parameter uncertainties and correlations
+        self._calculate_uncertainties_correlations()
+    else:
+        result.message = f"{result.message} Could not estimate error-bars."
+
+    np.seterr(**orig_warn_settings)
+
+    return result
+
+
+def _minimizer_nelder_fast(self, params=None, max_nfev=None, **kws):
+    """Nelder-Mead fit using the fast residual (``fast_nelder``)."""
+    result = self.prepare_fit(params=params)
+    self._check_fast_params()
+    result.method = "fast_nelder"
+    result.scipy_method = "Nelder-Mead"
+    variables = result._init_vals_internal
+    self.set_max_nfev(max_nfev, 2000 * (result.nvarys + 1))
+
+    fmin_kws = dict(method=result.scipy_method, options={"maxiter": 2 * self.max_nfev})
+    fmin_kws.update(self.kws)
+
+    if "maxiter" in kws:
+        warnings.warn(
+            _lmfit_minimizer.maxeval_warning.format(
+                "maxiter", _lmfit_minimizer.thisfuncname()
+            ),
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        kws.pop("maxiter")
+    fmin_kws.update(kws)
+
+    result.call_kws = fmin_kws
+
+    try:
+        ret = _scipy_minimize(self.penalty_fast, variables, **fmin_kws)
+    except _lmfit_minimizer.AbortFitException:
+        pass
+
+    if not result.aborted:
+        if isinstance(ret, dict):
+            for attr, value in ret.items():
+                setattr(result, attr, value)
+        else:
+            for attr in dir(ret):
+                if not attr.startswith("_"):
+                    setattr(result, attr, getattr(ret, attr))
+
+        result.x = np.atleast_1d(result.x)
+        result.residual = self._minimizer_residual_fast(result.x)
+        result.nfev -= 1
+    else:
+        result.x = result.last_internal_values
+        self.result.nfev -= 2
+        self._abort = False
+        result.residual = self._minimizer_residual_fast(result.x)
+        result.nfev += 1
+
+    # update params after finishing fitting
+    for name, val in zip(result.var_names, result.x):
+        result.params[name].value = result.params[name].from_internal(val)
+    result.params.update_constraints()
+
+    result._calculate_statistics()
+
+    # calculate the cov_x and estimate uncertainties/correlations
+    self.result.uvars = None
+    if (
+        not result.aborted
+        and self.calc_covar
+        and _lmfit_minimizer.HAS_NUMDIFFTOOLS
+        and len(result.residual) > len(result.var_names)
+    ):
+        _covar_ndt = self._calculate_covariance_matrix_fast(result.x)
+        if _covar_ndt is not None:
+            result.covar = self._int2ext_cov_x(_covar_ndt, result.x)
+            self._calculate_uncertainties_correlations()
+
+    return result
+
+
+def _is_fast_method(method):
+    method = method.lower()
+    return method.startswith("fast_leasts") or method == "fast_nelder"
+
+
+def _unpatched(func):
+    """Return the original function if `func` is already one of our wrappers.
+
+    Keeps the wrappers from stacking when this module is reloaded.
+    """
+    return getattr(func, "_threadcount_original", func)
+
+
+_original_minimize = _unpatched(lmfit.minimizer.Minimizer.minimize)
+_original_modelresult_init = _unpatched(lmfit.model.ModelResult.__init__)
+
+
+def _minimize_with_fast_methods(self, method="leastsq", params=None, **kws):
+    """Minimizer.minimize with the extra methods "fast_leastsq" and "fast_nelder".
+
+    All other methods are handled by the original :meth:`lmfit.Minimizer.minimize`.
+    """
+    if not _is_fast_method(method):
+        return _original_minimize(self, method=method, params=params, **kws)
+
+    kwargs = {"params": params}
+    kwargs.update(self.kws)
+    for maxnfev_alias in ("maxfev", "maxiter"):
+        if maxnfev_alias in kws:
+            warnings.warn(
+                _lmfit_minimizer.maxeval_warning.format(
+                    maxnfev_alias, _lmfit_minimizer.thisfuncname()
+                ),
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            kws.pop(maxnfev_alias)
+    kwargs.update(kws)
+
+    if method.lower().startswith("fast_leasts"):
+        return self.leastsq_fast(**kwargs)
+    return self.nelder_fast(**kwargs)
+
+
+def _modelresult_init(self, model, params, *args, **kwargs):
+    """ModelResult.__init__ that uses the fast residual for fast methods."""
+    method = kwargs.get("method", args[2] if len(args) > 2 else "leastsq")
+    fast = _is_fast_method(method)
+    if fast and isinstance(model, lmfit.CompositeModel):
+        raise NotImplementedError(
+            "Fast fitting methods are not available for CompositeModel. "
+            "Use normal methods instead."
+        )
+    _original_modelresult_init(self, model, params, *args, **kwargs)
+    if fast:
+        self.userfcn = model._residual_fast
+
+
 def extend_lmfit(lmfit):
     print("function extend_lmfit has been run")
 
@@ -477,6 +915,23 @@ def extend_lmfit(lmfit):
     lmfit.parameter.Parameters.order_gauss = order_gauss
 
     lmfit.parameter.Parameter.setup_bounds = _numba_setup_bounds
+
+    # fast fitting methods ("fast_leastsq", "fast_nelder")
+    _minimize_with_fast_methods._threadcount_original = _original_minimize
+    _modelresult_init._threadcount_original = _original_modelresult_init
+    lmfit.minimizer.Minimizer.minimize = _minimize_with_fast_methods
+    lmfit.model.ModelResult.__init__ = _modelresult_init
+    lmfit.minimizer.Minimizer._minimizer_residual_fast = _minimizer_residual_fast
+    lmfit.minimizer.Minimizer.penalty_fast = _minimizer_penalty_fast
+    lmfit.minimizer.Minimizer._calculate_covariance_matrix_fast = (
+        _minimizer_calculate_covariance_matrix_fast
+    )
+    lmfit.minimizer.Minimizer.leastsq_fast = _minimizer_leastsq_fast
+    lmfit.minimizer.Minimizer.nelder_fast = _minimizer_nelder_fast
+    lmfit.model.Model.eval_fast = _model_eval_fast
+    lmfit.minimizer.Minimizer._check_fast_params = _minimizer_check_fast_params
+    lmfit.model.ModelResult._check_fast_params = _modelresult_check_fast_params
+    lmfit.model.Model._residual_fast = _model_residual_fast
 
 
 # Save the original lmfit setup_bounds *before* extend_lmfit replaces it so

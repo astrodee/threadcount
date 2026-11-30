@@ -652,3 +652,139 @@ class TestNumbaSetupBoundsIntegration:
         result = model.fit(_Y, params, x=_X, method="least_squares")
         assert result.params["g1_sigma"].value >= 0.5
         assert result.params["g1_sigma"].value <= 3.0
+
+
+# ---------------------------------------------------------------------------
+# fast_leastsq / fast_nelder (monkey-patched from the light_dev lmfit fork)
+# ---------------------------------------------------------------------------
+
+
+def _gauss_fast(x, c, g1_center, g1_sigma, g1_height):
+    return c + g1_height * np.exp(-((x - g1_center) ** 2) / (2 * g1_sigma**2))
+
+
+_RNG = np.random.default_rng(1)
+_YN = _gauss_fast(_X, 2.0, 5006.8, 1.3, 40.0) + _RNG.normal(0, 0.8, _X.size)
+_W = np.full(_X.size, 1 / 0.8)
+
+
+def _fast_model_fit(method, bounded=True):
+    model = lmfit.Model(_gauss_fast)
+    params = model.make_params(c=1.0, g1_center=5004.0, g1_sigma=2.0, g1_height=30.0)
+    if bounded:
+        params["g1_sigma"].set(min=0.1, max=10)
+        params["g1_height"].set(min=0)
+        params["g1_center"].set(min=4995, max=5020)
+    return model.fit(_YN, params, x=_X, weights=_W, method=method)
+
+
+class TestFastMethods:
+    """fast_leastsq / fast_nelder reproduce the standard fits."""
+
+    @pytest.mark.parametrize("method", ["fast_leastsq", "fast_nelder"])
+    @pytest.mark.parametrize("bounded", [True, False])
+    def test_matches_standard_method(self, method, bounded):
+        standard = "leastsq" if method == "fast_leastsq" else "nelder"
+        fast = _fast_model_fit(method, bounded)
+        ref = _fast_model_fit(standard, bounded)
+        assert fast.method == method
+        assert fast.success
+        assert fast.chisqr == pytest.approx(ref.chisqr, rel=1e-5)
+        for name in ref.params:
+            assert fast.params[name].value == pytest.approx(
+                ref.params[name].value, rel=1e-3
+            )
+
+    @pytest.mark.parametrize("method", ["fast_leastsq", "fast_nelder"])
+    def test_uncertainties_estimated(self, method):
+        fast = _fast_model_fit(method)
+        ref = _fast_model_fit("leastsq")
+        assert fast.covar is not None
+        for name in ("g1_center", "g1_sigma", "g1_height"):
+            assert fast.params[name].stderr == pytest.approx(
+                ref.params[name].stderr, rel=1e-2
+            )
+
+    def test_bounds_respected(self):
+        fast = _fast_model_fit("fast_leastsq")
+        assert 0.1 <= fast.params["g1_sigma"].value <= 10
+        assert 4995 <= fast.params["g1_center"].value <= 5020
+
+    def test_aic_bic_remain_lmfit_values_and_real_variants_available(self):
+        fast = _fast_model_fit("fast_nelder")
+        assert fast.aic == pytest.approx(
+            fast.ndata * np.log(fast.chisqr / fast.ndata) + 2 * fast.nvarys
+        )
+        assert fast.aic_real == pytest.approx(fast.chisqr + 2 * fast.nvarys)
+        assert fast.bic_real == pytest.approx(
+            fast.chisqr + np.log(fast.ndata) * fast.nvarys
+        )
+
+    @pytest.mark.parametrize("method", ["fast_leastsq", "fast_nelder"])
+    @pytest.mark.parametrize("fixed", [["c"], ["g1_center", "g1_height"]])
+    def test_fixed_parameters_raise(self, method, fixed):
+        """A non-varying function argument would shift the others: raise."""
+        model = lmfit.Model(_gauss_fast)
+        params = model.make_params(
+            c=2.0, g1_center=5006.8, g1_sigma=2.0, g1_height=35.0
+        )
+        for name in fixed:
+            params[name].vary = False
+        with pytest.raises(ValueError, match="varying parameter") as exc:
+            model.fit(_YN, params, x=_X, weights=_W, method=method)
+        for name in fixed:
+            assert name in str(exc.value)
+
+    @pytest.mark.parametrize("method", ["fast_leastsq", "fast_nelder"])
+    def test_expression_constrained_argument_raises(self, method):
+        model = lmfit.Model(_gauss_fast)
+        params = model.make_params(
+            c=2.0, g1_center=5006.8, g1_sigma=2.0, g1_height=35.0
+        )
+        params["g1_height"].set(expr="20 * c")
+        with pytest.raises(ValueError, match="varying parameter"):
+            model.fit(_YN, params, x=_X, weights=_W, method=method)
+
+    def test_fixed_parameters_fine_with_standard_methods(self):
+        model = lmfit.Model(_gauss_fast)
+        params = model.make_params(
+            c=2.0, g1_center=5006.8, g1_sigma=2.0, g1_height=35.0
+        )
+        params["c"].vary = False
+        assert model.fit(_YN, params, x=_X, weights=_W, method="leastsq").success
+
+    @pytest.mark.parametrize("method", ["fast_leastsq", "fast_nelder"])
+    def test_residual_sign_matches_lmfit(self, method):
+        standard = "leastsq" if method == "fast_leastsq" else "nelder"
+        fast = _fast_model_fit(method)
+        ref = _fast_model_fit(standard)
+        np.testing.assert_allclose(fast.residual, ref.residual, atol=1e-2)
+        np.testing.assert_allclose(
+            fast.residual, (_YN - fast.best_fit) * _W, rtol=1e-6, atol=1e-9
+        )
+
+    def test_fast_leastsq_matches_leastsq_tightly(self):
+        fast = _fast_model_fit("fast_leastsq")
+        ref = _fast_model_fit("leastsq")
+        assert fast.chisqr == pytest.approx(ref.chisqr, rel=1e-9)
+        for name in ref.params:
+            assert fast.params[name].value == pytest.approx(
+                ref.params[name].value, rel=1e-6
+            )
+
+    def test_composite_model_raises(self):
+        model = tc.models.Const_1GaussModel()
+        with pytest.raises(NotImplementedError):
+            model.fit(_Y, model.guess(_Y, x=_X), x=_X, method="fast_nelder")
+
+    def test_standard_methods_unaffected(self):
+        result = _RESULT
+        assert result.method == "least_squares"
+        assert _fast_model_fit("powell").success
+
+    def test_patch_is_idempotent_on_reload(self):
+        import importlib
+
+        importlib.reload(tle)
+        assert _fast_model_fit("fast_nelder").success
+        assert _fast_model_fit("leastsq").success
